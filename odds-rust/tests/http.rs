@@ -19,6 +19,7 @@ impl Drop for Service {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.log_path);
     }
 }
 impl Service {
@@ -36,6 +37,24 @@ impl Service {
         legacy_target_overflow_tree: Option<&str>,
         expected_cohorts: Option<&str>,
         tail_algorithm: Option<&str>,
+    ) -> Self {
+        Self::start_with_settings_and_seed(
+            family_fallback,
+            target_overflow_tree,
+            legacy_target_overflow_tree,
+            expected_cohorts,
+            tail_algorithm,
+            None,
+        )
+    }
+
+    fn start_with_settings_and_seed(
+        family_fallback: Option<&str>,
+        target_overflow_tree: Option<&str>,
+        legacy_target_overflow_tree: Option<&str>,
+        expected_cohorts: Option<&str>,
+        tail_algorithm: Option<&str>,
+        random_seed: Option<&str>,
     ) -> Self {
         let log_path = std::env::temp_dir().join(format!(
             "golaberto-http-{}-{}.log",
@@ -55,6 +74,9 @@ impl Service {
             }
         }
         command.env("RUST_ODDS_LOG", "1");
+        if let Some(seed) = random_seed {
+            command.env("RARE_POSITION_RANDOM_SEED", seed);
+        }
         if let Some(value) = family_fallback {
             command.env("RUST_ODDS_FAMILY_FALLBACK", value);
         }
@@ -359,6 +381,55 @@ fn odds_http_accepts_october_11_group_16653_snapshot_for_novorizontino() {
         position_row[14].as_f64().unwrap(),
         estimate["probability"].as_f64().unwrap() * 100.0
     );
+}
+
+#[test]
+fn odds_http_integrates_final_round_scorelines_and_impossible_places() {
+    const REQUEST: &[u8] = include_bytes!("fixtures/serie-a-2026-round-37.json");
+    let service = Service::start_with_settings_and_seed(
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("5982349844488387"),
+    );
+    let (status, body) = service.request("POST", "/odds", REQUEST, false);
+    assert_eq!(status, 200);
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+
+    // Chapecoense (19) is locked into twentieth place by the remaining games.
+    for rank in 0..19 {
+        let estimate = &payload["rare_position_estimates"]["19"][rank.to_string()];
+        assert_eq!(estimate["reachability"], "impossible", "rank {rank}");
+        assert_eq!(estimate["probability"], 0.0, "rank {rank}");
+    }
+    assert_eq!(
+        payload["rare_position_estimates"]["19"]["19"]["probability"],
+        1.0
+    );
+    assert_eq!(payload["team_odds"]["19"]["Pos"][19], 100.0);
+
+    // Corinthians' seventeenth and eighteenth-place odds come from enumerating
+    // the final-round scorelines, including its exact zero-probability places.
+    let positions = payload["team_odds"]["13"]["Pos"].as_array().unwrap();
+    assert!((0.0055064..=0.0068714).contains(&positions[16].as_f64().unwrap()));
+    assert!((0.000001418..=0.000002033).contains(&positions[17].as_f64().unwrap()));
+    for rank in [16, 17] {
+        let estimate = &payload["rare_position_estimates"]["13"][rank.to_string()];
+        assert_eq!(estimate["design"], "final_round_scorelines");
+        assert_eq!(estimate["reachability"], "reachable");
+        assert_eq!(
+            positions[rank],
+            estimate["probability"].as_f64().unwrap() * 100.0
+        );
+    }
+    for rank in [18, 19] {
+        let estimate = &payload["rare_position_estimates"]["13"][rank.to_string()];
+        assert_eq!(estimate["reachability"], "impossible");
+        assert_eq!(estimate["probability"], 0.0);
+        assert_eq!(positions[rank], 0.0);
+    }
 }
 
 #[test]

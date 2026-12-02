@@ -203,8 +203,10 @@ fn two_team_head_to_head_bucket_probability_matches_poisson_reference() {
         }
     }
     let expected = favorable / total;
-    let (response, _) = api::calculate(request, 808, 1, 100).unwrap();
-    let estimate = &response.rare_position_estimates[&1][&0];
+    let model = Model::new(request.clone()).unwrap();
+    let (outcome_estimates, _) =
+        golaberto_odds::outcome_stratification::estimate(&model, 808).unwrap();
+    let estimate = &outcome_estimates[0];
     assert_eq!(estimate.design, "outcome_path_stratified");
     assert!(estimate.samples > 0);
     assert!(estimate.std_err.is_finite() && estimate.std_err > 0.);
@@ -214,6 +216,16 @@ fn two_team_head_to_head_bucket_probability_matches_poisson_reference() {
         estimate.probability,
         estimate.std_err
     );
+
+    let (response, _) = api::calculate(request, 808, 1, 100).unwrap();
+    let integrated = &response.rare_position_estimates[&1][&0];
+    assert_eq!(integrated.design, "integrated_scorelines");
+    assert!((integrated.probability - expected).abs() < 1e-12);
+    assert_eq!(integrated.samples, 0);
+    assert_eq!(integrated.hits, 0);
+    assert_eq!(integrated.std_err, 0.);
+    assert!(integrated.work_spent > 0);
+    assert_eq!(response.team_odds[&1].pos[0], integrated.probability * 100.);
 
     for odds in response.team_odds.values() {
         assert_eq!(odds.pos.len(), 2);

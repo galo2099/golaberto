@@ -7,6 +7,7 @@ use crate::{
     rng::derive,
 };
 mod guided_points;
+mod tilted_table;
 pub use golaberto_odds_core::search_support::{apply, crosscheck, enabled, parallel, policy, Cell};
 use std::sync::Arc;
 pub struct SearchResult {
@@ -1035,12 +1036,17 @@ fn structurally_possible_cells_with_proofs(
                 estimate.pool_guide = 0.;
                 continue;
             }
-            if point_proofs_supported(model) && !bounds.rank_possible(team, rank) {
+            if !has_direct_evidence(estimate)
+                && point_proofs_supported(model)
+                && !bounds.rank_possible(team, rank)
+            {
                 estimate.reachability = "impossible_by_points".into();
                 estimate.zero_hit_upper_95 = 0.;
                 estimate.pool_guide = 0.;
             } else {
-                estimate.reachability = "undecided".into();
+                if !has_direct_evidence(estimate) {
+                    estimate.reachability = "undecided".into();
+                }
                 cells.push(Cell { team, rank });
             }
         }
@@ -1166,14 +1172,20 @@ fn run_logged_inner(
     let Some(pmfs) = crate::pool::point_pmfs(model) else {
         return 0;
     };
+    let (tilted_count, tilted_work) =
+        tilted_table::estimate(model, &cells, estimates, seed, workers);
+    report(
+        "tilted_table",
+        serde_json::json!({"count":tilted_count,"work":tilted_work}),
+    );
     let (guided_count, guided_work) =
         guided_points::estimate(model, &bounds, &pmfs, &cells, estimates, seed, workers);
     report(
         "guided_points",
         serde_json::json!({"count":guided_count,"work":guided_work}),
     );
-    let mut witnesses = guided_count;
-    let mut work = guided_work;
+    let mut witnesses = guided_count + tilted_count;
+    let mut work = guided_work + tilted_work;
     cells.retain(|cell| {
         let estimate = &estimates[cell.index(model.n)];
         estimate.probability == 0. && estimate.reachability == "undecided"

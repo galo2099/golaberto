@@ -138,30 +138,37 @@ pub fn batched_scout(
 ) -> (Scout, Vec<Scout>) {
     let mut rng = Rng::new(seed);
     let seeds: Vec<_> = (0..10).map(|_| rng.int63()).collect();
+    let simulate = |batch: usize| {
+        let count = (batch + 1) * samples / 10 - batch * samples / 10;
+        (batch, scout(model, count, seeds[batch]))
+    };
     let next = AtomicUsize::new(0);
-    let mut results = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for _ in 0..workers.clamp(1, 4) {
-            let next = &next;
-            let seeds = &seeds;
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let batch = next.fetch_add(1, Ordering::Relaxed);
-                    if batch >= 10 {
-                        break;
+    let mut results = if workers <= 1 {
+        (0..10).map(simulate).collect()
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..workers.min(4) {
+                let next = &next;
+                let simulate = &simulate;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let batch = next.fetch_add(1, Ordering::Relaxed);
+                        if batch >= 10 {
+                            break;
+                        }
+                        local.push(simulate(batch));
                     }
-                    let count = (batch + 1) * samples / 10 - batch * samples / 10;
-                    local.push((batch, scout(model, count, seeds[batch])));
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect::<Vec<_>>()
-    });
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
     results.sort_by_key(|(i, _)| *i);
     let parts: Vec<_> = results.into_iter().map(|(_, r)| r).collect();
     let mut total = Scout::new(model, samples);
@@ -818,74 +825,10 @@ pub fn matched(
     raw
 }
 
-fn apply_pool_mask(matrix: &mut [f64], mask: &[bool]) {
-    for (value, &keep) in matrix.iter_mut().zip(mask) {
-        if !keep {
-            *value = 0.;
-        }
-    }
-}
-
 fn effective_impossible_ranks(proved: &[bool], hits: &[usize]) -> Vec<bool> {
     (0..hits.len())
         .map(|i| proved.get(i).copied().unwrap_or(false) && hits[i] == 0)
         .collect()
-}
-
-fn jackknife_matrices(
-    model: &Model,
-    scout: &Scout,
-    parts: &[Scout],
-    pmfs: &[Vec<(i32, f64)>],
-    bounds: &Bounds,
-    mask: &[bool],
-    workers: usize,
-) -> (Vec<Vec<f64>>, bool) {
-    let workers = workers.clamp(1, 4);
-    let next = AtomicUsize::new(0);
-    let results = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for _ in 0..workers {
-            let next = &next;
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let batch = next.fetch_add(1, Ordering::Relaxed);
-                    if batch >= parts.len() {
-                        break;
-                    }
-                    let leaveout = scout.subtract(&parts[batch]);
-                    let mut matrix = matched(model, &leaveout, pmfs, bounds);
-                    apply_pool_mask(&mut matrix, mask);
-                    for i in 0..matrix.len() {
-                        if mask[i] && matrix[i] <= 0. && leaveout.ranks[i] > 0 {
-                            matrix[i] = leaveout.ranks[i] as f64 / leaveout.samples as f64;
-                        }
-                    }
-                    let balanced = balance(&mut matrix, model.n);
-                    local.push((batch, matrix, balanced));
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect::<Vec<_>>()
-    });
-    ordered_jackknife_prefix(results)
-}
-
-fn ordered_jackknife_prefix(mut results: Vec<(usize, Vec<f64>, bool)>) -> (Vec<Vec<f64>>, bool) {
-    results.sort_by_key(|(batch, _, _)| *batch);
-    let mut matrices = Vec::with_capacity(results.len());
-    for (_, matrix, ok) in results {
-        if !ok {
-            return (matrices, false);
-        }
-        matrices.push(matrix);
-    }
-    (matrices, true)
 }
 
 pub fn zero_upper(samples: usize) -> f64 {
@@ -922,6 +865,8 @@ pub fn work_per_sample(model: &Model) -> u64 {
         (model.fixtures.len() + model.n) as u64
     }
 }
+const POOL_SAMPLES: usize = 100_000;
+
 pub fn production(model: &Model, seed: i64, workers: usize) -> Vec<Estimate> {
     production_logged(model, seed, workers, None)
 }
@@ -931,9 +876,9 @@ pub fn production_logged(
     workers: usize,
     log: Option<&RequestLog>,
 ) -> Vec<Estimate> {
-    let samples = 100000;
+    let samples = POOL_SAMPLES;
     let phase = Instant::now();
-    let (scout, parts) = batched_scout(model, samples, derive(seed, "pooled-point-scout"), workers);
+    let (scout, _) = batched_scout(model, samples, derive(seed, "pooled-point-scout"), workers);
     if let Some(log) = log {
         log.stage(
             "pool.mc",
@@ -960,98 +905,31 @@ pub fn production_logged(
     let impossible =
         effective_impossible_ranks(&crate::rank_support::impossible_ranks(model), &scout.ranks);
     let phase = Instant::now();
-    let guide = pmfs
-        .as_ref()
-        .map(|pmfs| matched(model, &scout, pmfs, &bounds));
-    let mut needed = vec![false; model.n * model.n];
-    if let Some(g) = &guide {
-        for i in 0..needed.len() {
-            needed[i] = scout.ranks[i] == 0
-                && !impossible.get(i).copied().unwrap_or(false)
-                && g[i].is_finite()
-                && g[i] > 0.;
-        }
-    }
-    let witnessed = witnesses::find(model, &needed, derive(seed, "pooled-point-witness"));
+    let guide = if scout
+        .ranks
+        .iter()
+        .zip(&impossible)
+        .any(|(&hits, &excluded)| hits == 0 && !excluded)
+    {
+        pmfs.as_ref()
+            .map(|pmfs| matched(model, &scout, pmfs, &bounds))
+    } else {
+        None
+    };
     if let Some(log) = log {
         log.stage(
             "pool.matched_guide",
             phase,
-            json!({"supported":guide.is_some(), "needed":needed.iter().filter(|&&v| v).count()}),
+            json!({"supported": guide.is_some()}),
         );
     }
     let mut estimates = Vec::with_capacity(model.n * model.n);
-    let mut published_matrix = guide.clone();
-    let mut keep = vec![true; model.n * model.n];
-    for i in 0..keep.len() {
-        let hit = scout.ranks[i] > 0;
-        let proved_impossible = impossible.get(i).copied().unwrap_or(false);
-        keep[i] = !proved_impossible && (hit || witnessed.get(i).copied().unwrap_or(false));
-        if let Some(matrix) = published_matrix.as_mut() {
-            if !keep[i] {
-                matrix[i] = 0.;
-            } else if hit && matrix[i] <= 0. {
-                matrix[i] = scout.ranks[i] as f64 / samples as f64;
-            }
-        }
-    }
-    let mut fallback_reason = if published_matrix.is_none() {
-        Some("unsupported_point_pmfs")
-    } else {
-        None
-    };
-    if let Some(matrix) = published_matrix.as_mut() {
-        if !balance(matrix, model.n) {
-            published_matrix = None;
-            fallback_reason = Some("invalid_balanced_matrix");
-        }
-    }
-    let phase = Instant::now();
-    let leaveout = if let (Some(pmfs), Some(_)) = (&pmfs, &published_matrix) {
-        let (matrices, ok) =
-            jackknife_matrices(model, &scout, &parts, pmfs, &bounds, &keep, workers);
-        if !ok {
-            published_matrix = None;
-            fallback_reason = Some("invalid_jackknife_matrix");
-        }
-        matrices
-    } else {
-        Vec::new()
-    };
-    if let Some(log) = log {
-        log.stage(
-            "pool.jackknife",
-            phase,
-            json!({"batches": if published_matrix.is_some() { leaveout.len() } else { 0 }}),
-        );
-        if let Some(reason) = fallback_reason {
-            log.event(
-                "rust_odds_fallback",
-                json!({"design":"plain_mc","reason":reason}),
-            );
-        }
-    }
     for t in 0..model.n {
         for r in 0..model.n {
             let index = t * model.n + r;
             let hits = scout.ranks[index];
-            let native = hits as f64 / samples as f64;
-            let pooled = published_matrix.as_ref().map(|m| m[index]);
-            let p = if impossible.get(index).copied().unwrap_or(false) {
-                0.
-            } else {
-                pooled.unwrap_or(native)
-            };
-            let se = if pooled.is_some() && !leaveout.is_empty() {
-                let mean = leaveout.iter().map(|m| m[index]).sum::<f64>() / leaveout.len() as f64;
-                (0.9 * leaveout
-                    .iter()
-                    .map(|m| (m[index] - mean).powi(2))
-                    .sum::<f64>())
-                .sqrt()
-            } else {
-                (native * (1. - native) / (samples - 1) as f64).sqrt()
-            };
+            let p = hits as f64 / samples as f64;
+            let se = (p * (1. - p) / (samples - 1) as f64).sqrt();
             let mut upper = if hits == 0 { zero_upper(samples) } else { 0. };
             let mut hard_bound = 0.;
             let mut rank_possible = true;
@@ -1085,36 +963,146 @@ pub fn production_logged(
                 std_err: se,
                 samples,
                 hits,
-                ess: if pooled.is_some() { 0. } else { hits as f64 },
-                meets_precision_goal: pooled.is_none() && hits >= 10 && p > 0. && se / p <= 0.5,
-                max_event_weight_share: if pooled.is_none() && hits > 0 {
-                    1. / hits as f64
-                } else {
-                    0.
-                },
+                ess: hits as f64,
+                meets_precision_goal: hits >= 10 && p > 0. && se / p <= 0.5,
+                max_event_weight_share: if hits > 0 { 1. / hits as f64 } else { 0. },
                 mean_weight: 1.,
                 work_spent: work,
                 available: true,
                 relative_se: if p > 0. { Some(se / p) } else { None },
-                design: if pooled.is_some() {
-                    "matched_point_pool"
-                } else {
-                    "plain_mc"
-                }
-                .into(),
+                design: "plain_mc".into(),
                 reachability: if proved_impossible {
                     "impossible_by_points".into()
-                } else if hits == 0 && witnessed.get(index).copied().unwrap_or(false) && p > 0. {
-                    "witness".into()
                 } else {
                     String::new()
                 },
-                zero_hit_upper_95: if hits == 0 && p > 0. { 0. } else { upper },
+                zero_hit_upper_95: upper,
                 ..Default::default()
             });
         }
     }
+    if model.n > 64 {
+        // For large tables, one concrete season can settle many ranks whose
+        // donor estimate already contradicts the native sample.
+        witness_guides(model, &mut estimates, seed, true);
+    }
     estimates
+}
+
+fn plausible_donor(estimate: &Estimate, native_samples: usize) -> bool {
+    estimate.probability == 0.
+        && estimate.hits == 0
+        && !estimate.reachability.starts_with("impossible")
+        && estimate.pool_guide > 0.
+        && estimate.pool_guide <= zero_upper(native_samples).min(estimate.zero_hit_upper_95)
+}
+
+fn witness_guides(model: &Model, estimates: &mut [Estimate], seed: i64, oversized_only: bool) {
+    let needed: Vec<_> = estimates
+        .iter()
+        .map(|e| {
+            e.pool_guide > 0.
+                && (!oversized_only || e.pool_guide > e.zero_hit_upper_95)
+                && e.probability == 0.
+                && e.hits == 0
+                && !e.reachability.starts_with("impossible")
+                && !matches!(
+                    e.reachability.as_str(),
+                    "witness" | "reachable_by_construction"
+                )
+        })
+        .collect();
+    let found = witnesses::find(model, &needed, derive(seed, "pooled-point-witness"));
+    for (e, witnessed) in estimates.iter_mut().zip(found) {
+        if witnessed {
+            e.reachability = "witness".into();
+        }
+    }
+}
+
+pub fn borrow_remaining(model: &Model, estimates: &mut [Estimate], seed: i64) {
+    witness_guides(model, estimates, seed, false);
+    // Retain a verified zero if the final few fixtures exceed the integration budget.
+    if model.fixtures.len() <= 2 {
+        return;
+    }
+    allocate_borrowed(estimates, model.n, POOL_SAMPLES);
+}
+
+fn allocate_borrowed(estimates: &mut [Estimate], n: usize, native_samples: usize) {
+    let upper = zero_upper(native_samples);
+    let mut candidates: Vec<_> = estimates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            (matches!(
+                e.reachability.as_str(),
+                "witness" | "reachable_by_construction"
+            ) && plausible_donor(e, native_samples))
+            .then_some(i)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    candidates.sort_by(|&a, &b| estimates[b].pool_guide.total_cmp(&estimates[a].pool_guide));
+    let mut checks = 100_000usize;
+    // A four-cell exchange preserves both margins without rescaling measured tails.
+    // Spend at most 1% of any observed cell, shared across all exchanges.
+    let mut spare: Vec<_> = estimates
+        .iter()
+        .map(|e| {
+            if e.design == "plain_mc" && e.hits > 0 {
+                e.probability * 0.01
+            } else {
+                0.
+            }
+        })
+        .collect();
+    let mut team_budget = vec![upper; n];
+    let mut rank_budget = team_budget.clone();
+    for i in candidates {
+        if checks == 0 {
+            break;
+        }
+        let (team, rank) = (i / n, i % n);
+        let p = estimates[i].pool_guide;
+        if p > team_budget[team].min(rank_budget[rank]) {
+            continue;
+        }
+        let mut best = None;
+        let mut capacity = 0.;
+        'rectangle: for (s, &a) in spare[team * n..(team + 1) * n].iter().enumerate() {
+            if a < p || a <= capacity {
+                continue;
+            }
+            for t in 0..n {
+                if checks == 0 {
+                    break 'rectangle;
+                }
+                checks -= 1;
+                let available = a.min(spare[t * n + rank]).min(spare[t * n + s]);
+                if available >= p && available > capacity {
+                    capacity = available;
+                    best = Some((team * n + s, t * n + rank, t * n + s));
+                }
+            }
+        }
+        if let Some((a, b, c)) = best {
+            for (peer, delta) in [(a, -p), (b, -p), (c, p)] {
+                estimates[peer].probability += delta;
+                spare[peer] -= p;
+                estimates[peer].relative_se =
+                    Some(estimates[peer].std_err / estimates[peer].probability);
+            }
+            team_budget[team] -= p;
+            rank_budget[rank] -= p;
+            estimates[i].probability = p;
+            estimates[i].design = "matched_point_pool".into();
+            estimates[i].meets_precision_goal = false;
+            estimates[i].relative_se = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1175,6 +1163,64 @@ mod tests {
 
         let supported = model_with_unplayed_game(0, 1, 2);
         assert!(super::point_pmfs(&supported).is_some());
+    }
+
+    #[test]
+    fn borrowing_is_a_last_resort_at_the_observed_sample_size() {
+        let samples = 20_000;
+        let cells = || {
+            [0., 0.5, 0.5, 0.5, 0.25, 0.25, 0.5, 0.25, 0.25].map(|p| super::Estimate {
+                probability: p,
+                hits: (p * samples as f64) as usize,
+                samples,
+                design: "plain_mc".into(),
+                ..Default::default()
+            })
+        };
+        for (donor, evidence, expected) in [
+            (0.05, "witness", 0.),
+            (0.0001, "undecided", 0.),
+            (0.0001, "impossible_by_points", 0.),
+            (0.0001, "witness", 0.0001),
+        ] {
+            let mut e = cells();
+            e[0].pool_guide = donor;
+            e[0].zero_hit_upper_95 = super::zero_upper(samples);
+            e[0].reachability = evidence.into();
+            super::allocate_borrowed(&mut e, 3, samples);
+            assert_eq!(e[0].probability, expected);
+            assert!(valid(&e.map(|x| x.probability), 3));
+        }
+        let mut e = cells();
+        e[4].hits = 0;
+        e[4].pool_guide = 0.0001;
+        e[4].reachability = "reachable_by_construction".into();
+        e[4].design = "conditioned".into();
+        super::allocate_borrowed(&mut e, 3, samples);
+        assert_eq!(e[4].probability, 0.25);
+    }
+
+    #[test]
+    fn multiple_borrowed_places_cannot_exceed_the_zero_hit_budget_for_a_zone() {
+        let samples = 20_000;
+        let mut e = [
+            0., 0., 0.5, 0.5, 0.5, 0.5, 0., 0., 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25,
+        ]
+        .map(|p| super::Estimate {
+            probability: p,
+            hits: (p * samples as f64) as usize,
+            samples,
+            design: "plain_mc".into(),
+            ..Default::default()
+        });
+        for cell in &mut e[..2] {
+            cell.pool_guide = 0.0001;
+            cell.zero_hit_upper_95 = super::zero_upper(samples);
+            cell.reachability = "witness".into();
+        }
+        super::allocate_borrowed(&mut e, 4, samples);
+        assert_eq!(e[0].probability + e[1].probability, 0.0001);
+        assert!(valid(&e.map(|cell| cell.probability), 4));
     }
 
     #[test]

@@ -362,7 +362,7 @@ impl LazyJoint {
             || m.ids.len() != m.n
             || m.n > 64
             || m.fixtures.len() > 256
-            || m.fixtures.iter().any(|g| g.home == g.away)
+            || m.fixtures.iter().any(|g| g.home == g.away || g.home >= m.n || g.away >= m.n)
         {
             return None;
         }

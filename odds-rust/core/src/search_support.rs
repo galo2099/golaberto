@@ -18,6 +18,9 @@ pub fn enabled(name: &str) -> bool {
 }
 
 pub fn parallel<T: Send, F: Fn(usize) -> T + Sync>(count: usize, workers: usize, f: F) -> Vec<T> {
+    if workers <= 1 {
+        return (0..count).map(f).collect();
+    }
     let next = AtomicUsize::new(0);
     let mut results = std::thread::scope(|scope| {
         let f = &f;

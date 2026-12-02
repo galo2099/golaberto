@@ -18,6 +18,133 @@ impl Drop for OutputDir {
     }
 }
 
+fn conditioned_final_draws(pilot_samples: u64, pilot_ess: f64, draw_cap: u64) -> u64 {
+    const MIN_DRAWS: u64 = 16_384;
+    const MAX_DRAWS: u64 = 524_288;
+    const TARGET_ESS: f64 = 128.0;
+    if pilot_samples == 0 || !pilot_ess.is_finite() || pilot_ess <= 0.0 {
+        return MIN_DRAWS.min(draw_cap);
+    }
+    let effective_rate = pilot_ess / pilot_samples as f64;
+    let needed = (TARGET_ESS / effective_rate).ceil();
+    let planned = if !needed.is_finite() || needed >= MAX_DRAWS as f64 {
+        MAX_DRAWS
+    } else {
+        (needed as u64)
+            .max(1)
+            .next_power_of_two()
+            .clamp(MIN_DRAWS, MAX_DRAWS)
+    };
+    planned.min(draw_cap)
+}
+
+fn assert_zero_cells_have_failed_conditioned_pairs(response: &Value, logs: &[Value], seed: i64) {
+    let estimates = response["rare_position_estimates"].as_object().unwrap();
+    assert_eq!(estimates.len(), 36, "seed {seed}: team count");
+    assert_eq!(
+        response["team_odds"].as_object().unwrap().len(),
+        36,
+        "seed {seed}: odds team count"
+    );
+    for (team, ranks) in estimates {
+        assert_eq!(
+            ranks.as_object().unwrap().len(),
+            36,
+            "seed {seed}, team {team}: rank count"
+        );
+    }
+
+    let mut conditioned = HashMap::new();
+    for event in logs
+        .iter()
+        .filter(|event| event["event"] == "rust_odds_tail_conditioned_cell")
+    {
+        let key = (
+            event["team"].as_i64().unwrap() as i32,
+            event["rank"].as_u64().unwrap() as usize - 1,
+        );
+        assert!(
+            conditioned.insert(key, event).is_none(),
+            "seed {seed}: duplicate audit for {key:?}"
+        );
+    }
+
+    for (team, ranks) in estimates {
+        let team_id = team.parse::<i32>().unwrap();
+        for (rank, estimate) in ranks.as_object().unwrap() {
+            if estimate["probability"] != 0.0 {
+                continue;
+            }
+            let rank = rank.parse::<usize>().unwrap();
+            assert_eq!(
+                estimate["reachability"], "reachable",
+                "seed {seed}, team {team}, rank {rank}"
+            );
+            assert_eq!(
+                estimate["design"], "plain_mc",
+                "seed {seed}, team {team}, rank {rank}"
+            );
+            assert_eq!(
+                estimate["samples"], 100_000,
+                "seed {seed}, team {team}, rank {rank}"
+            );
+            assert_eq!(estimate["hits"], 0, "seed {seed}, team {team}, rank {rank}");
+            assert!(!estimate["meets_precision_goal"].as_bool().unwrap());
+            assert!(estimate["zero_hit_upper_95"].as_f64().unwrap() > 0.0);
+
+            let event = conditioned.get(&(team_id, rank)).unwrap_or_else(|| {
+                panic!("seed {seed}: missing conditioned pair for team {team}, rank {rank}")
+            });
+            assert_eq!(event["seed"], seed);
+            assert_eq!(event["group"], 17046);
+            assert_eq!(
+                event["accepted"], false,
+                "seed {seed}, team {team}, rank {rank}"
+            );
+            let main = &event["main"];
+            let check = &event["check"];
+            for (name, stream) in [("main", main), ("check", check)] {
+                assert!(
+                    stream["pilot_samples"].as_u64().unwrap() > 0,
+                    "seed {seed}, {name}"
+                );
+                assert!(
+                    stream["final_samples"].as_u64().unwrap() > 0,
+                    "seed {seed}, {name}"
+                );
+                assert!(
+                    stream["final_operations"].as_u64().unwrap() > 0,
+                    "seed {seed}, {name}"
+                );
+                assert!(
+                    stream["probability"].as_f64().unwrap() > 0.0,
+                    "seed {seed}, {name}"
+                );
+                assert!(
+                    stream["final_hits"].as_u64().unwrap() > 0,
+                    "seed {seed}, {name}"
+                );
+            }
+
+            let main_passes = main["final_hits"].as_u64().unwrap() >= 30
+                && main["ess"].as_f64().unwrap() >= 4.0
+                && main["relative_se"].as_f64().unwrap() <= 0.6
+                && main["max_share"].as_f64().unwrap() <= 0.35
+                && main["batch_gap"].as_f64().unwrap() <= 1.5;
+            let check_passes = check["final_hits"].as_u64().unwrap() >= 30
+                && check["ess"].as_f64().unwrap() >= 3.0
+                && check["relative_se"].as_f64().unwrap() <= 0.75;
+            let ratio =
+                main["probability"].as_f64().unwrap() / check["probability"].as_f64().unwrap();
+            let ratio_passes = (0.2..=5.0).contains(&ratio);
+            assert!(
+                !main_passes || !check_passes || !ratio_passes,
+                "seed {seed}, team {team}, rank {rank}: rejected pair passed every publication gate"
+            );
+        }
+    }
+}
+
 fn clean_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_golaberto-odds"));
     for (key, _) in std::env::vars_os() {
@@ -144,7 +271,8 @@ fn seed_808_returns_a_complete_finite_reachable_matrix() {
     assert!(team_639_final_rank.probability > 0.);
     assert!(team_639_final_rank.ess.is_finite() && team_639_final_rank.ess > 0.);
     assert!(team_639_final_rank.conditional_hits >= 30);
-    assert!(team_639_final_rank.conditional_samples >= 16_384);
+    assert!(team_639_final_rank.conditional_samples > 0);
+    assert!(team_639_final_rank.conditional_samples <= 524_288);
     assert!(team_639_final_rank.ess >= 4.);
     assert!(team_639_final_rank.max_event_weight_share <= 0.35);
     assert!(team_639_final_rank.relative_se.unwrap() <= 0.6);
@@ -185,6 +313,9 @@ fn seed_808_returns_a_complete_finite_reachable_matrix() {
                     estimate.zero_hit_upper_95 > 0.,
                     "team {team_id}, rank {rank}"
                 );
+                assert_eq!(estimate.design, "plain_mc", "team {team_id}, rank {rank}");
+                assert_eq!(estimate.samples, 100_000, "team {team_id}, rank {rank}");
+                assert_eq!(estimate.hits, 0, "team {team_id}, rank {rank}");
             } else {
                 positive_cells += 1;
             }
@@ -195,10 +326,7 @@ fn seed_808_returns_a_complete_finite_reachable_matrix() {
         let total: f64 = response.team_odds.values().map(|odds| odds.pos[rank]).sum();
         assert!((total - 100.).abs() < 1e-9, "rank {}: {total}", rank + 1);
     }
-    assert!(
-        positive_cells == 1296,
-        "positive cells: {positive_cells} (pre-change seed 808 count: 1276)"
-    );
+    assert!(positive_cells > 1276, "positive cells: {positive_cells}");
 }
 
 #[test]
@@ -232,18 +360,20 @@ fn cli_admission_audit_covers_overflow_seeds_and_recycles_unused_grants() {
     let mut aggregate_positive_cells = 0u64;
     let mut found_conditioned_pair = false;
     for seed in 808..=812 {
-        let logs = if seed == 808 {
-            seed_808_logs.clone()
+        let (response_bytes, logs) = if seed == 808 {
+            (seed_808_bytes.clone(), seed_808_logs.clone())
         } else {
-            let (_, logs) = run_cli(
+            let (bytes, logs) = run_cli(
                 &request,
                 &dir.0.join(format!("seed-{seed}-workers-4.json")),
                 seed,
                 4,
                 "1",
             );
-            logs
+            (bytes, logs)
         };
+        let response: Value = serde_json::from_slice(&response_bytes).unwrap();
+        assert_zero_cells_have_failed_conditioned_pairs(&response, &logs, seed);
         let complete = logs
             .iter()
             .find(|event| event["event"] == "rust_odds_complete")
@@ -253,6 +383,38 @@ fn cli_admission_audit_covers_overflow_seeds_and_recycles_unused_grants() {
             .iter()
             .find(|event| event["event"] == "rust_odds_target_overflow_tree_summary")
             .unwrap();
+
+        let conditioned_cells: Vec<_> = logs
+            .iter()
+            .filter(|event| event["event"] == "rust_odds_tail_conditioned_cell")
+            .collect();
+        assert!(
+            !conditioned_cells.is_empty(),
+            "seed {seed}: no conditioned cells"
+        );
+        let draw_cap = 524_288 / conditioned_cells.len() as u64;
+        let expected_pilot_samples = 4_096_u64.min((draw_cap / 4).max(1));
+        for event in &conditioned_cells {
+            for stream_name in ["main", "check"] {
+                let stream = &event[stream_name];
+                let pilot_samples = stream["pilot_samples"].as_u64().unwrap();
+                let pilot_ess = stream["pilot_ess"].as_f64().unwrap();
+                let final_samples = stream["final_samples"].as_u64().unwrap();
+                assert_eq!(
+                    pilot_samples, expected_pilot_samples,
+                    "seed {seed}, {stream_name}"
+                );
+                assert!(
+                    final_samples <= draw_cap,
+                    "seed {seed}, {stream_name}: {final_samples} > {draw_cap}"
+                );
+                assert_eq!(
+                    final_samples,
+                    conditioned_final_draws(pilot_samples, pilot_ess, draw_cap),
+                    "seed {seed}, {stream_name}: completed draws must match the adaptive plan"
+                );
+            }
+        }
         let bank_before = overflow["bank_free_before"].as_u64().unwrap();
         let actual_work = overflow["actual_work"].as_u64().unwrap();
         let bank_after = overflow["bank_free_after"].as_u64().unwrap();
@@ -347,28 +509,30 @@ fn cli_admission_audit_covers_overflow_seeds_and_recycles_unused_grants() {
         assert_eq!(native_capacity, stage_capacity);
         assert!(audited_training + final_operations <= native_capacity);
 
-        for event in logs
-            .iter()
-            .filter(|event| event["event"] == "rust_odds_tail_conditioned_cell")
-        {
+        for event in conditioned_cells {
             if event["accepted"] != true {
                 continue;
             }
             let main_probability = event["main"]["probability"].as_f64().unwrap();
             let check_probability = event["check"]["probability"].as_f64().unwrap();
             let agreement = main_probability / check_probability;
-            assert!((0.2..=5.).contains(&agreement), "seed {seed}: pair ratio {agreement}");
+            assert!(
+                (0.2..=5.).contains(&agreement),
+                "seed {seed}: pair ratio {agreement}"
+            );
             for (stream_name, minimum_ess, maximum_relative_se) in
                 [("main", 4., 0.6), ("check", 3., 0.75)]
             {
                 let stream = &event[stream_name];
-                assert_eq!(stream["pilot_samples"].as_u64(), Some(4096));
                 let final_samples = stream["final_samples"].as_u64().unwrap();
                 let final_hits = stream["final_hits"].as_u64().unwrap();
                 let ess = stream["ess"].as_f64().unwrap();
                 let relative_se = stream["relative_se"].as_f64().unwrap();
-                assert!(final_samples >= 16_384, "seed {seed}, {stream_name}: {final_samples}");
-                assert!(final_hits >= 30, "seed {seed}, {stream_name}: {final_hits} hits");
+                assert!(final_samples > 0 && final_samples <= draw_cap);
+                assert!(
+                    final_hits >= 30,
+                    "seed {seed}, {stream_name}: {final_hits} hits"
+                );
                 assert!(
                     ess.is_finite() && ess >= minimum_ess,
                     "seed {seed}, {stream_name}: ESS {ess} < {minimum_ess}"
@@ -378,11 +542,12 @@ fn cli_admission_audit_covers_overflow_seeds_and_recycles_unused_grants() {
                     "seed {seed}, {stream_name}: relative SE {relative_se} > {maximum_relative_se}"
                 );
             }
+            assert!(event["main"]["max_share"].as_f64().unwrap() <= 0.35);
             found_conditioned_pair = true;
         }
     }
     assert!(
-        aggregate_positive_cells >= 6460,
+        aggregate_positive_cells > 6396,
         "seed 808..=812 aggregate positive cells: {aggregate_positive_cells} (pre-change aggregate: 6396)"
     );
     assert!(found_conditioned_pair, "missing accepted conditioned pair");

@@ -19,9 +19,8 @@ fixed seed. Every cell is compared with the frozen probability using six
 combined standard errors plus three scout counts of allowance. A second default
 test checks the current 100,000-season production pool's matrix and compares
 cells with at least 25 reference hits using six combined standard errors plus
-three production counts of allowance. The matched-point estimator uses a
-ten-batch jackknife for its sampling error. Differences due to borrowing are
-also checked against the independent Go simulations. See
+three production counts of allowance. The native frequencies use their binomial sampling errors. The complete-forecast
+benchmark also measures deviation from the five independent Go references. See
 `odds-rust/README.md` for commands.
 
 The references never enter the estimator. They are noisy test expectations,

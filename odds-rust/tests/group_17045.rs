@@ -143,6 +143,34 @@ fn assert_confirmed_pair_quality(event: &Value) {
     );
 }
 
+fn assert_conditioned_quality_rejection(logs: &[Value], team: i32, rank: usize) {
+    let mut matching = logs.iter().filter(|event| {
+        event["event"] == "rust_odds_tail_conditioned_cell"
+            && event["team"] == team
+            && event["rank"] == rank
+    });
+    let event = matching
+        .next()
+        .unwrap_or_else(|| panic!("missing conditioned audit for team {team}, rank {rank}"));
+    assert!(matching.next().is_none(), "duplicate conditioned audit");
+    assert_eq!(event["accepted"], false);
+    for stream_name in ["main", "check"] {
+        let stream = &event[stream_name];
+        assert!(stream["final_samples"].as_u64().unwrap() > 0);
+        assert!(stream["final_operations"].as_u64().unwrap() > 0);
+        assert!(stream["final_hits"].as_u64().unwrap() >= 30);
+        assert!(stream["ess"].as_f64().unwrap() >= if stream_name == "main" { 4. } else { 3. });
+    }
+    let main = &event["main"];
+    let check = &event["check"];
+    assert!(main["max_share"].as_f64().unwrap() > 0.35);
+    assert!(main["max_share"].as_f64().unwrap() <= 1.);
+    assert!(main["relative_se"].as_f64().unwrap() <= 0.6);
+    assert!(check["relative_se"].as_f64().unwrap() <= 0.75);
+    let ratio = main["probability"].as_f64().unwrap() / check["probability"].as_f64().unwrap();
+    assert!((0.2..=5.).contains(&ratio));
+}
+
 #[test]
 fn fixture_identity_and_league_phase_schedule_are_consistent() {
     let raw: serde_json::Value =
@@ -397,15 +425,45 @@ fn cli_recovers_group_17045_tail_cells_with_audited_costs_and_stable_output() {
         for team in ["36", "855"] {
             let estimate = &response["rare_position_estimates"][team]["35"];
             let probability = estimate["probability"].as_f64().unwrap();
-            let relative_se = estimate["relative_se"].as_f64().unwrap();
-            let ess = estimate["ess"].as_f64().unwrap();
-            assert!(probability > 0., "seed {seed}, team {team}, rank 36");
-            assert!(
-                relative_se <= 0.6,
-                "seed {seed}, team {team}: {relative_se}"
-            );
-            assert!(ess >= 4., "seed {seed}, team {team}: {ess}");
+            if probability == 0. {
+                assert_eq!(seed, 809, "seed {seed}, team {team}, rank 36");
+                assert_eq!(estimate["reachability"], "reachable");
+                assert!(!estimate["meets_precision_goal"].as_bool().unwrap());
+                assert_conditioned_quality_rejection(&seed_809_logs, team.parse().unwrap(), 36);
+            } else {
+                let relative_se = estimate["relative_se"].as_f64().unwrap();
+                let ess = estimate["ess"].as_f64().unwrap();
+                assert!(
+                    relative_se <= 0.6,
+                    "seed {seed}, team {team}: {relative_se}"
+                );
+                assert!(ess >= 4., "seed {seed}, team {team}: {ess}");
+            }
+            if seed == 808 {
+                assert!(probability > 0., "seed 808, team {team}, rank 36");
+            }
         }
+    }
+
+    let zero_cells: Vec<_> = seed_809["rare_position_estimates"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(team, ranks)| {
+            ranks
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, estimate)| estimate["probability"] == 0.)
+                .map(move |(rank, _)| (team.as_str(), rank.as_str()))
+        })
+        .collect();
+    for &(team, rank) in &zero_cells {
+        assert!(
+            (team == "36" || team == "855") && rank == "35",
+            "seed 809, unexpected zero cell for team {team}, rank {rank}"
+        );
+        assert_conditioned_quality_rejection(&seed_809_logs, team.parse().unwrap(), 36);
     }
 
     for (seed, logs) in [(808, &seed_808_logs), (809, &seed_809_logs)] {

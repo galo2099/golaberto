@@ -94,7 +94,11 @@ fn pooled_odds_and_zero_cell_search_are_deterministic() {
     let production = pool::production(&model, 809, 1);
     assert!(production
         .iter()
-        .all(|estimate| estimate.design == "matched_point_pool"));
+        .all(|estimate| if estimate.design == "matched_point_pool" {
+            estimate.hits == 0 && estimate.reachability == "witness"
+        } else {
+            estimate.design == "plain_mc"
+        }));
     assert!(pool::valid(
         &production
             .iter()
@@ -163,26 +167,20 @@ fn pooled_odds_and_zero_cell_search_are_deterministic() {
     assert_eq!(plain_mc[0].probability, 0.);
     assert_eq!(plain_mc[0].pool_guide, 1.);
 
-    // The B3 fixture has a concrete 10-0 witness for team 2689 finishing
-    // first. This cell has no native hits, so pooling must retain its positive
-    // estimate only after the private witness search finds a complete season.
     let b3 = Model::new(b3_request()).unwrap();
-    let pooled = golaberto_odds::pool::production(&b3, 809, 1);
-    let first_place_team = b3.ids[..b3.n].iter().position(|&id| id == 2689).unwrap();
-    let first_place = &pooled[first_place_team * b3.n];
-    assert_eq!(first_place.hits, 0);
-    assert!(first_place.probability > 0.);
-    assert_eq!(first_place.design, "matched_point_pool");
-    assert_eq!(first_place.reachability, "witness");
-
-    // Also inspect the complete fixture matrix, without fixing its number of
-    // borrowed cells as the pool and witness methods improve.
-    let borrowed: Vec<_> = pooled
-        .iter()
-        .filter(|estimate| estimate.hits == 0 && estimate.probability > 0.)
-        .collect();
-    assert!(!borrowed.is_empty());
-    assert!(borrowed.iter().all(|estimate| {
-        estimate.design == "matched_point_pool" && estimate.reachability == "witness"
-    }));
+    let mut estimates = pool::production(&b3, 809, 1);
+    let team = b3.ids[..b3.n].iter().position(|&id| id == 2689).unwrap();
+    let index = team * b3.n;
+    assert_eq!(estimates[index].hits, 0);
+    assert_eq!(estimates[index].probability, 0.);
+    search::run(&b3, 809, 1, &mut estimates);
+    let direct = estimates[index].probability;
+    pool::borrow_remaining(&b3, &mut estimates, 809);
+    let finish = &estimates[index];
+    if direct > 0. {
+        assert_eq!(finish.probability, direct);
+    } else {
+        assert_eq!(finish.reachability, "witness");
+    }
+    assert_ne!(finish.design, "matched_point_pool");
 }

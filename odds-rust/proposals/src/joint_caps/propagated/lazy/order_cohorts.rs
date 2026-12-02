@@ -157,7 +157,7 @@ impl LazyJoint {
             && m.ids.len() == m.n
             && m.n <= 64
             && m.fixtures.len() <= 256
-            && m.fixtures.iter().all(|g| g.home != g.away)
+            && m.fixtures.iter().all(|g| g.home != g.away && g.home < m.n && g.away < m.n)
             && cell.team < m.n
             && cell.rank < m.n;
         if !valid_model {
@@ -529,8 +529,11 @@ impl LazyJoint {
         let wins = m.keys.get(1) == Some(&Key::W);
         let mut d = vec![0usize; n];
         for game in &m.fixtures {
-            d[game.home] = d[game.home].saturating_add(1);
-            d[game.away] = d[game.away].saturating_add(1);
+            for team in [game.home, game.away] {
+                if let Some(count) = d.get_mut(team) {
+                    *count = count.saturating_add(1);
+                }
+            }
         }
         let stride = if wins {
             m.base

@@ -27,11 +27,14 @@ fn new_fixture_pooling_stays_finite_and_balanced_for_seeds_800_through_819() {
         );
         assert!(
             estimates.iter().all(|estimate| {
-                estimate.design == "matched_point_pool"
-                    && estimate.probability.is_finite()
+                (if estimate.hits == 0 && estimate.probability > 0. {
+                    estimate.design == "matched_point_pool" && estimate.reachability == "witness"
+                } else {
+                    estimate.design == "plain_mc"
+                }) && estimate.probability.is_finite()
                     && (0.0..=1.0).contains(&estimate.probability)
             }),
-            "seed {seed} fell back from the matched design"
+            "seed {seed} published an invalid estimate or borrowed without evidence"
         );
     }
 }

@@ -1,9 +1,10 @@
 # Rust odds and ratings service
 
-The Rust odds service estimates finishing positions by matching teams on final
-points across 100,000 simulated seasons. A team can borrow a rank estimate
-when a complete season places that team in that rank under the competition's
-tiebreak rules. The service also uses outcome stratification when affordable.
+The native Rust odds and ratings service first tries final-round scoreline
+integration. Otherwise it uses cost-selected outcome stratification when
+affordable, or each team's own rank frequencies across 100,000 simulated seasons.
+Matches on final points guide recovery of unobserved ranks; bounded borrowing
+requires a verified complete season under the competition's tiebreak rules.
 A separate scout measures game importance.
 The pipeline also uses exact point PMFs, impossibility proofs, conditional sampling, rank-directed
 importance sampling, neighborhood and constructive witnesses, point-tilt/gap
@@ -29,8 +30,10 @@ applies to points-first groups of up to 64 teams with 3/1/0 scoring, no bonus
 points, and 1–256 remaining fixtures. Every fixture must be between group teams.
 Estimation and confirmation each train an independent proposal for the target
 team's results.
-A separate 4,096-draw pilot sizes each final batch to aim for 128 effective
-samples. The final batches range from 16,384 to 524,288 draws per stream.
+Each stream divides a budget of 524,288 final draws across eligible cells.
+A pilot of up to 4,096 draws estimates how many draws the cell needs to reach
+128 effective samples. The final batch targets at least 16,384 draws when the
+cell's share of the budget allows it.
 
 For positions still unresolved near either end of the table, a particle filter
 simulates the target team's matches first. It then completes each rival's
@@ -120,6 +123,14 @@ One release binary serves all five application endpoints on port 6577.
 
 ## Outcome stratification and general search
 
+The odds API tries final-round integration before outcome stratification and
+simulation. It integrates small supported score spaces with at most two
+remaining fixtures, or combines disjoint remaining matches conditional on the
+target team's scoreline, with residual tied comparisons sampled separately.
+Eligibility includes at most 24 teams and no bonus points. Unsupported or
+unaffordable requests continue through the general pipeline. A completely
+integrated request skips targeted search and borrowing.
+
 The Rust standings sorter follows Ruby's numeric head-to-head rules.
 It builds comparison mini-tables from the teams tied on points and recursively
 resolves narrower ties. When the whole current table is tied, or it contains
@@ -192,13 +203,28 @@ places even when the team's best and worst finishes lie on opposite sides of
 them. Joint proofs use the remaining schedule to rule out additional ranks
 before targeted sampling starts.
 
-A finish observed for another team on matching points supplies a pooled
-estimate. To use it for a team with zero direct hits, the service generates
-complete scorelines and checks the team's actual place with the production
-standings sorter. All scores in that season must be supported by the match
-model. The pool applies the same exclusions when balancing the full matrix and
-its ten jackknife replicates. A constructed season establishes feasibility and
-leaves the team's Monte Carlo hit count unchanged.
+The general estimator starts with each team's own rank frequencies. A sampled
+finish stays positive even when it occurs only once. For eligible final rounds
+the calculator integrates supported scorelines and the competition's tiebreaks.
+When the remaining games are disjoint it combines rival matches conditional on
+the target team's score, sampling only the residual effect of tied comparisons.
+
+Other teams' finishes at similar points guide the search for unobserved ranks.
+The bounded importance sampler can share simulated seasons across a team's
+rare positions, weighting each season by its full fixture likelihood. Borrowing
+comes after team-specific estimators and requires a verified reachable finish,
+zero direct hits and a donor estimate within both the direct zero-hit 95%
+upper bound and any tighter bound. An oversized donor is discarded. A balanced
+exchange limits changes to observed neighbors and preserves both marginals.
+A verified reachable finish can retain a zero numerical estimate. No borrowing
+takes place with two or fewer fixtures left.
+
+When a team has a single nonzero estimate, the response publishes it as exactly
+100% if it is reachable and within 0.05 percentage points of 100. Values above
+100 must also be within four floating-point epsilons at that scale. Any positive
+alternative, however small, prevents this normalization. Each alternative keeps
+its own reachability evidence, so a zero estimate can still be reachable or
+undecided.
 
 Remaining candidates can enter the target-point sampler. It conditions on each feasible points
 total for the target team, draws scores for the remaining fixtures, and ranks the
@@ -267,10 +293,12 @@ odds-rust/target/release/golaberto-odds estimate \
 Arguments are request path, output path, seed, and worker count (1–4).
 The default seed is 808 for reproducible CLI experiments. Requests with zones
 include the 20,000-season game-importance scout; requests without zones return
-the same zero importance directly. Affordable stratification plans use the path
-estimator. For larger searches, the service pools rank observations from the
-100,000 simulated seasons by final points. A zero-hit team can borrow an
-estimate for a rank it reaches in a verified score scenario.
+the same zero importance directly. Eligible final rounds use scoreline
+integration first; otherwise affordable stratification plans use the path
+estimator. Larger searches start with each team’s own rank frequencies across
+100,000 simulated seasons. Matching final points guides targeted recovery;
+bounded borrowing comes afterward for zero-hit ranks with a verified reachable
+finish and a donor estimate within the direct zero-hit upper bound.
 Timings go to stderr; the response goes to the output file.
 
 ```sh
@@ -280,6 +308,22 @@ RUST_ODDS_PROFILE=1 odds-rust/target/release/golaberto-odds estimate \
 ```
 
 `bench` repeats complete requests and reports a median.
+
+### Flamengo's 13th-place estimate
+
+For the saved group 16498 request below, the native service and the new
+Golaberto calculator both estimate a probability of `4.096e-40` at seed
+13001. The [accuracy regression](tests/expected_cohorts.rs) compares that
+finish with an earlier simulation estimate of `1.311e-33` and allows a
+factor of 50 in either direction. The current estimate falls below that range.
+Both confirmation runs for the selected sampling strategy agree on the
+smaller value. The exact probability remains unknown.
+
+```sh
+odds-rust/target/release/golaberto-odds estimate \
+  odds-rust/tests/fixtures/group-16498-expected-cohorts.json /tmp/flamengo-odds.json 13001 4
+jq '.rare_position_estimates["17"]["12"].probability' /tmp/flamengo-odds.json
+```
 
 ### Workspace crates
 

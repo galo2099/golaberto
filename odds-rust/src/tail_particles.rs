@@ -461,13 +461,20 @@ fn summarize(values: &[f64], work: u64) -> Result {
     result
 }
 
-fn stream(model: &Model, target: usize, rank: usize, seed: i64, stream_name: &str) -> Result {
+fn stream(
+    model: &Model,
+    target: usize,
+    rank: usize,
+    seed: i64,
+    stream_name: &str,
+    islands: usize,
+) -> Result {
     let proposals = target_proposals(model, target, rank);
     let blocks = rival_blocks(model, target, rank);
     let future = future_point_pmfs(model, &blocks);
-    let mut values = Vec::with_capacity(ISLANDS);
+    let mut values = Vec::with_capacity(islands);
     let mut work = 0u64;
-    for island in 0..ISLANDS {
+    for island in 0..islands {
         let island_seed = derive(seed, &format!("tail-particles-{stream_name}-{island}"));
         let (value, spent) = one_island(
             model,
@@ -497,11 +504,26 @@ pub(crate) fn run(
     if cells.is_empty() {
         return (0, 0);
     }
+    let islands = (6 * ISLANDS / cells.len()).clamp(2, ISLANDS);
     let outcomes = crate::search::parallel(cells.len(), workers, |i| {
         let (target, rank) = cells[i];
         let cell_seed = derive(seed, &format!("tail-particle-cell-{target}-{rank}"));
-        let main = stream(model, target, rank, derive(cell_seed, "main"), "main");
-        let check = stream(model, target, rank, derive(cell_seed, "check"), "check");
+        let main = stream(
+            model,
+            target,
+            rank,
+            derive(cell_seed, "main"),
+            "main",
+            islands,
+        );
+        let check = stream(
+            model,
+            target,
+            rank,
+            derive(cell_seed, "check"),
+            "check",
+            islands,
+        );
         let work = main.work.saturating_add(check.work);
         let rough = crate::rare_tail::value("RUST_ODDS_RARE_TAIL_QUALITY") == "order";
         let ok = crate::rare_tail::accepted(&main, &check, rough)
@@ -696,7 +718,7 @@ mod tests {
         // Rival teams 1 and 2 share a fixture, and GD/GF settle point ties.
         for rank in [0, 2] {
             let exact = exact_rank_probability(&model, 0, rank);
-            let sampled = stream(&model, 0, rank, 991 + rank as i64, "oracle");
+            let sampled = stream(&model, 0, rank, 991 + rank as i64, "oracle", super::ISLANDS);
             assert!((0. ..1.).contains(&exact), "rank={rank}, exact={exact}");
             assert!(
                 (sampled.probability - exact).abs() < (5. * sampled.std_err).max(0.01),

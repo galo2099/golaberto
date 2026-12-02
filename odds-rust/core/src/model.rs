@@ -163,6 +163,7 @@ pub struct DiscreteReachability {
 
 #[derive(Default)]
 struct SortTrace {
+    fixed_scores: bool,
     decisions: Vec<bool>,
     cursor: usize,
     missing: bool,
@@ -684,7 +685,7 @@ impl Model {
     ) -> bool {
         for key in &keys[start..] {
             if matches!(key, Key::Gd | Key::Gf | Key::Average | Key::Away) {
-                if let Some(t) = trace.as_deref_mut() {
+                if let Some(t) = trace.as_deref_mut().filter(|t| !t.fixed_scores) {
                     if t.capture_score_guidance {
                         self.capture_score_key(t, *key, a, b, &c[a], &c[b], scores, game_scope);
                     } else if self
@@ -972,7 +973,7 @@ impl Model {
     ) -> bool {
         for key in &self.keys[start..] {
             if matches!(key, Key::Gd | Key::Gf | Key::Average | Key::Away) {
-                if let Some(t) = trace.as_deref_mut() {
+                if let Some(t) = trace.as_deref_mut().filter(|t| !t.fixed_scores) {
                     if t.capture_score_guidance {
                         // Raw pair comparisons are already expressed by the
                         // two campaigns; pair-game scopes are supplied by the
@@ -1050,6 +1051,45 @@ impl Model {
             *t = i;
         }
         crate::sort::sort(order, &mut |a, b| self.less(a, b, c, scores, rng));
+    }
+
+    pub(crate) fn integrate_fixed_scores(
+        &self,
+        campaigns: &[Campaign],
+        scores: &[[i32; 2]],
+        mass: f64,
+        values: &mut [f64],
+        remaining: &mut usize,
+    ) -> Option<()> {
+        let mut pending = vec![(Vec::new(), mass)];
+        let mut rng = Rng::new(0);
+        let mut order = vec![0; self.n];
+        while let Some((decisions, weight)) = pending.pop() {
+            *remaining = remaining.checked_sub(1)?;
+            for (i, t) in order.iter_mut().enumerate() {
+                *t = i;
+            }
+            let mut trace = SortTrace {
+                fixed_scores: true,
+                decisions,
+                ..Default::default()
+            };
+            crate::sort::sort(&mut order, &mut |a, b| {
+                self.less_with_trace(a, b, campaigns, scores, &mut rng, &mut Some(&mut trace))
+            });
+            if trace.missing {
+                let mut other = trace.decisions.clone();
+                other.push(false);
+                trace.decisions.push(true);
+                pending.push((other, weight * 0.5));
+                pending.push((trace.decisions, weight * 0.5));
+            } else {
+                for (r, &team) in order.iter().enumerate() {
+                    values[team * self.n + r] += weight;
+                }
+            }
+        }
+        Some(())
     }
 
     /// Over-approximate ranks for one fixed W/D/L path while leaving every

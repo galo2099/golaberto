@@ -227,8 +227,16 @@ pub fn calculate_logged(
         );
     }
     let phase = Instant::now();
-    let stratified = crate::outcome_stratification::estimate(&model, seed);
-    let mut estimates = if let Some((estimates, diagnostic)) = stratified {
+    let integrated = golaberto_odds_core::final_round::estimate(&model, seed);
+    let entirely_integrated = integrated.is_some();
+    let stratified = if entirely_integrated {
+        None
+    } else {
+        crate::outcome_stratification::estimate(&model, seed)
+    };
+    let mut estimates = if let Some(estimates) = integrated {
+        estimates
+    } else if let Some((estimates, diagnostic)) = stratified {
         log.stage("outcome_stratification.paths", phase, diagnostic);
         estimates
     } else {
@@ -237,7 +245,13 @@ pub fn calculate_logged(
     let pool_ms = phase.elapsed().as_secs_f64() * 1000.;
     log.stage("pool", phase, json!({"cells":cell_counts(&estimates), "design": estimates.first().map(|e|e.design.as_str()).unwrap_or("empty")}));
     let phase = Instant::now();
-    let work = crate::search::run_logged(&model, seed, workers, &mut estimates, Some(log));
+    let work = if entirely_integrated {
+        0
+    } else {
+        let work = crate::search::run_logged(&model, seed, workers, &mut estimates, Some(log));
+        pool::borrow_remaining(&model, &mut estimates, seed);
+        work
+    };
     for e in &mut estimates {
         e.work_spent += work;
     }
@@ -251,7 +265,8 @@ pub fn calculate_logged(
     let mut team_odds = BTreeMap::new();
     let mut rare_position_estimates = BTreeMap::new();
     for t in 0..model.n {
-        let row = estimates[t * model.n..(t + 1) * model.n].to_vec();
+        let mut row = estimates[t * model.n..(t + 1) * model.n].to_vec();
+        normalize_only_estimate(&mut row);
         team_odds.insert(
             model.ids[t],
             Odds {
@@ -294,6 +309,20 @@ pub fn calculate_logged(
 }
 
 // Normalize only response copies; search and diagnostic labels stay detailed.
+fn normalize_only_estimate(row: &mut [Estimate]) {
+    let mut nonzero = row.iter_mut().filter(|e| e.probability != 0.);
+    if let (Some(only), None) = (nonzero.next(), nonzero.next()) {
+        let percent = 100. * only.probability;
+        // Preserve the calculator's row-total and upper-bound validation for malformed output.
+        if public_reachability(only) == "reachable"
+            && (percent - 100.).abs() <= 0.05
+            && percent <= 100. + 4. * f64::EPSILON * 100.
+        {
+            only.probability = 1.;
+        }
+    }
+}
+
 fn public_reachability(estimate: &Estimate) -> &'static str {
     if estimate.reachability.starts_with("impossible") {
         "impossible"
@@ -312,6 +341,41 @@ fn public_reachability(estimate: &Estimate) -> &'static str {
 #[cfg(test)]
 mod response_tests {
     use super::*;
+
+    #[test]
+    fn a_single_estimated_finish_keeps_the_evidence_for_the_alternatives() {
+        let near_one = 99.99999999999062 / 100.;
+        for (label, probability, expected, status) in [
+            ("impossible_by_points", 0., 1., "impossible"),
+            ("witness", 0., 1., "reachable"),
+            ("undecided", 0., 1., "undecided"),
+            ("witness", 1e-40, near_one, "reachable"),
+        ] {
+            let mut row = [
+                Estimate {
+                    probability: near_one,
+                    ..Estimate::default()
+                },
+                Estimate {
+                    probability,
+                    reachability: label.into(),
+                    ..Estimate::default()
+                },
+            ];
+            normalize_only_estimate(&mut row);
+            assert_eq!(row[0].probability, expected);
+            assert_eq!(row[1].probability, probability);
+            assert_eq!(public_reachability(&row[1]), status);
+        }
+        for invalid in [0.9, 1.00001] {
+            let mut row = [Estimate {
+                probability: invalid,
+                ..Estimate::default()
+            }];
+            normalize_only_estimate(&mut row);
+            assert_eq!(row[0].probability, invalid);
+        }
+    }
 
     #[test]
     fn public_status_has_three_values_including_unobserved_and_plain_mc_cells() {

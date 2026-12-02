@@ -3,6 +3,7 @@ pub mod conditioned;
 pub mod config;
 pub mod domains;
 pub mod family_config;
+pub mod final_round;
 pub mod goal_completion;
 pub mod goal_tilt;
 pub mod head_buckets;

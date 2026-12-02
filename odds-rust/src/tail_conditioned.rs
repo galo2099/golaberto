@@ -40,7 +40,9 @@ fn adaptive_draws(pilot_samples: usize, pilot_ess: f64) -> usize {
         0.0
     };
     if effective_rate <= 0.0 || !effective_rate.is_finite() {
-        return MAX_DRAWS;
+        // A pilot without effective hits gives no evidence that a larger run will
+        // resolve this rank. Give it one independent check before the next estimator.
+        return MIN_DRAWS;
     }
     let needed = (TARGET_ESS / effective_rate).ceil();
     if !needed.is_finite() || needed >= MAX_DRAWS as f64 {
@@ -58,6 +60,7 @@ fn run_proposal(
     setup_seed: i64,
     pilot_seed: i64,
     final_seed: i64,
+    draw_cap: usize,
 ) -> ProposalRun {
     let allowance = LazyJoint::order_constructor_allowance(model, cell);
     let (plan, _setup_charge, gate) = LazyJoint::new_order_base(model, cell, setup_seed, allowance);
@@ -68,8 +71,9 @@ fn run_proposal(
             gate,
         };
     };
-    let pilot = plan.sample_order_pilot(model, PILOT_DRAWS, pilot_seed, usize::MAX);
-    let draws = adaptive_draws(pilot.samples, pilot.ess);
+    let pilot_draws = PILOT_DRAWS.min((draw_cap / 4).max(1));
+    let pilot = plan.sample_order_pilot(model, pilot_draws, pilot_seed, usize::MAX);
+    let draws = adaptive_draws(pilot.samples, pilot.ess).min(draw_cap);
     let final_result = plan.sample(model, draws, final_seed);
     ProposalRun {
         pilot,
@@ -86,10 +90,11 @@ fn nominal_work(run: &ProposalRun) -> u64 {
     run.pilot.work.saturating_add(run.final_result.work)
 }
 
-fn paired_veto_lower(main: &ProposalRun, check: &ProposalRun) -> Option<f64> {
+fn paired_veto_lower(main: &ProposalRun, check: &ProposalRun, draw_cap: usize) -> Option<f64> {
     let complete = |run: &ProposalRun| {
-        run.pilot.samples == PILOT_DRAWS
-            && run.final_result.samples == adaptive_draws(run.pilot.samples, run.pilot.ess)
+        run.pilot.samples == PILOT_DRAWS.min((draw_cap / 4).max(1))
+            && run.final_result.samples
+                == adaptive_draws(run.pilot.samples, run.pilot.ess).min(draw_cap)
             && run.final_result.probability.is_finite()
             && run.final_result.probability > 0.0
     };
@@ -148,6 +153,9 @@ pub(crate) fn run(
     if cells.is_empty() {
         return (0, 0);
     }
+    // Independent main and check streams each share one final-sampling allowance
+    // across the group, even when many new zero-hit cells need recovery.
+    let draw_cap = MAX_DRAWS / cells.len();
     let rough = crate::rare_tail::value("RUST_ODDS_RARE_TAIL_QUALITY") == "order";
     // Main and check proposals have independent seeds and no data dependency.
     // Schedule them separately so a worker can start another proposal while a
@@ -167,6 +175,7 @@ pub(crate) fn run(
             derive(base_seed, &format!("{stream}-setup")),
             derive(base_seed, &format!("{stream}-pilot")),
             derive(base_seed, &format!("{stream}-final")),
+            draw_cap,
         )
     });
     let mut proposal_runs = proposal_runs.into_iter();
@@ -194,7 +203,8 @@ pub(crate) fn run(
             .saturating_add(nominal_work(&outcome.check));
         let index = outcome.cell.index(model.n);
         let retained_lower = estimates[index].native_cohort_lower;
-        let paired_lower = paired_veto_lower(&outcome.main, &outcome.check).unwrap_or(0.0);
+        let paired_lower =
+            paired_veto_lower(&outcome.main, &outcome.check, draw_cap).unwrap_or(0.0);
         estimates[index].native_cohort_lower = paired_lower.max(retained_lower);
         if outcome.accepted {
             search::apply(
@@ -258,8 +268,8 @@ mod tests {
 
     #[test]
     fn adaptive_draws_rounds_and_respects_bounds() {
-        assert_eq!(adaptive_draws(PILOT_DRAWS, 0.0), MAX_DRAWS);
-        assert_eq!(adaptive_draws(PILOT_DRAWS, f64::NAN), MAX_DRAWS);
+        assert_eq!(adaptive_draws(PILOT_DRAWS, 0.0), MIN_DRAWS);
+        assert_eq!(adaptive_draws(PILOT_DRAWS, f64::NAN), MIN_DRAWS);
         assert_eq!(adaptive_draws(PILOT_DRAWS, 32.0), MIN_DRAWS);
         assert_eq!(adaptive_draws(PILOT_DRAWS, 16.0), 32_768);
         assert_eq!(adaptive_draws(PILOT_DRAWS, 12.0), 65_536);
@@ -289,13 +299,13 @@ mod tests {
         let main = proposal(5.0e-35, 0.0);
         let check = proposal(6.0e-34, 0.0);
         assert_eq!(
-            paired_veto_lower(&main, &check),
+            paired_veto_lower(&main, &check, MAX_DRAWS),
             Some(PAIRED_VETO_ALPHA * 5.0e-35)
         );
 
         let mut incomplete = proposal(6.0e-34, 0.0);
         incomplete.final_result.samples -= 1;
-        assert_eq!(paired_veto_lower(&main, &incomplete), None);
+        assert_eq!(paired_veto_lower(&main, &incomplete, MAX_DRAWS), None);
     }
 
     #[test]

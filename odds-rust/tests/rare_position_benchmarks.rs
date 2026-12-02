@@ -213,13 +213,11 @@ fn production_pool_is_valid_and_tracks_frozen_reference() {
         for team in 0..model.n {
             for position in 0..model.n {
                 let estimate = &estimates[team * model.n + position];
-                let expected_design = if model.request.id == 99003 {
-                    // This dominant-team fixture deliberately exercises the
-                    // plain-MC fallback when the matched matrix cannot be
-                    // balanced to the production tolerance.
-                    "plain_mc"
-                } else {
+                let expected_design = if estimate.hits == 0 && estimate.probability > 0. {
+                    assert_eq!(estimate.reachability, "witness");
                     "matched_point_pool"
+                } else {
+                    "plain_mc"
                 };
                 assert_eq!(
                     estimate.design, expected_design,

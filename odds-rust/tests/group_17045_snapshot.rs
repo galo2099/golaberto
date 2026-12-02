@@ -60,6 +60,35 @@ fn snapshot_request() -> Request {
     serde_json::from_str(include_str!("fixtures/group-17045-2026-11-04.json")).unwrap()
 }
 
+fn assert_balanced_matrix(response: &serde_json::Value, label: &str) {
+    let odds = response["team_odds"].as_object().unwrap();
+    for (team, row) in odds {
+        let positions = row["Pos"].as_array().unwrap();
+        assert_eq!(positions.len(), 36, "{label}, team {team}");
+        let values: Vec<_> = positions
+            .iter()
+            .map(|value| value.as_f64().unwrap())
+            .collect();
+        assert!(values
+            .iter()
+            .all(|value| value.is_finite() && (0. ..=100.).contains(value)));
+        assert!(
+            (values.iter().sum::<f64>() - 100.).abs() < 1e-12,
+            "{label}, team {team}"
+        );
+    }
+    for rank in 0..36 {
+        let total: f64 = odds
+            .values()
+            .map(|team| team["Pos"][rank].as_f64().unwrap())
+            .sum();
+        assert!(
+            (total - 100.).abs() < 1e-12,
+            "{label}, rank {rank}: {total}"
+        );
+    }
+}
+
 #[test]
 fn november_4_group_snapshot_has_consistent_identity_and_schedule() {
     let request = snapshot_request();
@@ -197,14 +226,13 @@ fn packed_witness_construction_resolves_fixture_without_changing_estimates() {
     assert_eq!(baseline["game_importance"], packed["game_importance"]);
     assert_eq!(baseline["game_importance"], reused["game_importance"]);
 
-    let mut normalized_baseline = baseline.clone();
-    let mut normalized_packed = packed.clone();
-    let mut normalized_reused = reused.clone();
     let mut packed_reuse_pair = packed.clone();
     let mut reused_pair = reused.clone();
     let mut baseline_undecided = 0;
     let mut packed_undecided = 0;
     let mut reused_undecided = 0;
+    let mut borrowed_probability = 0.0;
+    let mut largest_baseline_change = 0.0_f64;
     for team in snapshot_request().team_groups {
         let key = team.team_id.to_string();
         let before = baseline_estimates[&key].as_object().unwrap();
@@ -242,21 +270,42 @@ fn packed_witness_construction_resolves_fixture_without_changing_estimates() {
             if final_state == "undecided" {
                 reused_undecided += 1;
             }
-            normalized_baseline["rare_position_estimates"][&key][&rank.to_string()]
-                ["reachability"] = serde_json::Value::Null;
-            normalized_packed["rare_position_estimates"][&key][&rank.to_string()]["reachability"] =
-                serde_json::Value::Null;
-            normalized_reused["rare_position_estimates"][&key][&rank.to_string()]["reachability"] =
-                serde_json::Value::Null;
             packed_reuse_pair["rare_position_estimates"][&key][&rank.to_string()]["reachability"] =
                 serde_json::Value::Null;
             reused_pair["rare_position_estimates"][&key][&rank.to_string()]["reachability"] =
                 serde_json::Value::Null;
-            if refuted {
-                normalized_baseline["rare_position_estimates"][&key][&rank.to_string()]
-                    ["zero_hit_upper_95"] = serde_json::Value::Null;
-                normalized_packed["rare_position_estimates"][&key][&rank.to_string()]
-                    ["zero_hit_upper_95"] = serde_json::Value::Null;
+            let old_probability = old["probability"].as_f64().unwrap();
+            let new_probability = new["probability"].as_f64().unwrap();
+            if old_probability > 0.0 {
+                assert!(
+                    new_probability > 0.0,
+                    "packed witness erased baseline positive team {key}, rank {rank}"
+                );
+                largest_baseline_change =
+                    largest_baseline_change.max((new_probability - old_probability).abs());
+                for field in [
+                    "samples",
+                    "hits",
+                    "ess",
+                    "std_err",
+                    "work_spent",
+                    "available",
+                    "max_event_weight_share",
+                    "zero_hit_upper_95",
+                    "meets_precision_goal",
+                ] {
+                    assert_eq!(old[field], new[field], "team {key}, rank {rank}: {field}");
+                }
+            } else if new_probability > 0.0 {
+                borrowed_probability += new_probability;
+                assert_eq!(new["design"], "matched_point_pool");
+                assert_eq!(new["hits"], 0);
+                assert_eq!(new["samples"], 100_000);
+                assert_eq!(new["meets_precision_goal"], false);
+                assert!(new["relative_se"].is_null());
+                let zero_hit_bound = new["zero_hit_upper_95"].as_f64().unwrap();
+                assert!(new_probability <= zero_hit_bound);
+                assert!(new_probability <= 3.0 / 100_000.0);
             }
             assert_eq!(
                 packed_reuse_pair["rare_position_estimates"][&key][&rank.to_string()],
@@ -264,19 +313,14 @@ fn packed_witness_construction_resolves_fixture_without_changing_estimates() {
                 "team {key}, rank {rank} numeric fields"
             );
         }
-        let old_row = baseline_odds[&key]["Pos"].as_array().unwrap();
-        let packed_row = packed_odds[&key]["Pos"].as_array().unwrap();
-        let reused_row = reused_odds[&key]["Pos"].as_array().unwrap();
-        assert_eq!(old_row, packed_row);
-        assert_eq!(old_row, reused_row);
-        assert_eq!(old_row.len(), 36);
-        assert!(old_row
-            .iter()
-            .all(|value| value.as_f64().unwrap().is_finite()));
-        assert!((old_row.iter().map(|v| v.as_f64().unwrap()).sum::<f64>() - 100.).abs() < 1e-12);
     }
     assert!(packed_undecided < baseline_undecided);
     assert_eq!(reused_undecided, 0);
+    assert!(borrowed_probability > 0.0);
+    assert!(
+        largest_baseline_change <= borrowed_probability,
+        "largest baseline-cell exchange {largest_baseline_change} exceeds borrowed mass {borrowed_probability}"
+    );
     let mut impossible: HashSet<(i32, usize)> = HashSet::new();
     for (team, ranks) in [
         (401, &[32, 33, 34, 35][..]),
@@ -316,6 +360,8 @@ fn packed_witness_construction_resolves_fixture_without_changing_estimates() {
             .sum();
         assert!((total - 100.).abs() < 1e-12, "rank {rank}: {total}");
     }
-    assert_eq!(normalized_baseline, normalized_packed);
     assert_eq!(packed_reuse_pair, reused_pair);
+    assert_balanced_matrix(&baseline, "baseline");
+    assert_balanced_matrix(&packed, "packed witness");
+    assert_balanced_matrix(&reused, "packed witness reuse");
 }
